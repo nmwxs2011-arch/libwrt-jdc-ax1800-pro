@@ -12,6 +12,8 @@ set -e
 #   3) 首次启动配置 99-custom（管理地址 / 打印 / 扫描 / 定时 / 服务自启）
 #   4) 只更新新增的 PassWall2 源（不 clean、不全量 update，保护 nss feed）
 #   5) 默认管理地址改为 192.168.123.1（config_generate + uci-defaults 双保险）
+#   v5.5：强制修正 luci-app-passwall2 的 Kconfig 块（default y + 去 depends），
+#         解决「软链/FEED/依赖全 OK，但 defconfig 仍把它踢成 not set」的最后一环。
 # ============================================================
 
 # ---------- 1) dnsmasq DNSMASQ HIJACK 端口补丁 ----------
@@ -165,6 +167,36 @@ make prepare-tmpinfo >/dev/null 2>&1 || {
   echo ">>> WARNING: prepare-tmpinfo failed; will retry via defconfig later" >&2
 }
 
+# 【关键修复 v5.5】直接修正 Kconfig 块，强制 luci-app-passwall2 参与最终配置。
+# 上一轮日志证明：软链在、FEED=y、7 个依赖=y、Kconfig 里也有 config 符号，
+# 但 make defconfig 后仍是 "# CONFIG_PACKAGE_luci-app-passwall2 is not set"。
+# 说明 Kconfig 块里还有条件（default y if DEFAULT_* / depends on / choice 默认 All）
+# 在 defconfig 阶段把它压成 n。这里把该包的 Kconfig 块改写成无条件 default y，
+# 并删掉块内 depends on，同时把 Basic_Core 默认从 All 改为 SingBox（避开 xray-core）。
+# 只改 tmp 下的生成文件，不动 feeds 源码；touch 保证后续 defconfig 不会重新覆盖。
+force_pw2_kconfig() {
+  local f="tmp/.config-package.in"
+  [ -f "$f" ] || { echo ">>> WARNING: $f missing; skip Kconfig force" >&2; return 1; }
+  local s e
+  s=$(grep -n '^config PACKAGE_luci-app-passwall2$' "$f" 2>/dev/null | head -1 | cut -d: -f1)
+  [ -n "$s" ] || { echo ">>> WARNING: pw2 Kconfig symbol not found; skip force" >&2; return 1; }
+  e=$(awk -v s="$s" 'NR>s && /^config /{print NR; exit}' "$f")
+  [ -n "$e" ] || e=$((s + 80))
+  awk -v s="$s" -v e="$e" '
+    NR==s+2 && /^[[:space:]]*default y if DEFAULT_luci-app-passwall2$/ {
+      print "\t\tdefault y"; next
+    }
+    NR>=s && NR<e && /^[[:space:]]*depends on / { next }
+    /^[[:space:]]*default PACKAGE_luci-app-passwall2_Basic_Core_All/ {
+      sub(/default PACKAGE_luci-app-passwall2_Basic_Core_All[^#]*/, "default PACKAGE_luci-app-passwall2_Basic_Core_SingBox")
+    }
+    { print }
+  ' "$f" > "$f.v55" && mv "$f.v55" "$f"
+  touch "$f"
+  echo ">>> v5.5: pw2 Kconfig forced (default y, deps stripped, SingBox core)"
+}
+force_pw2_kconfig || true
+
 # 【关键修复 v5】显式把 .config 里的 FEED 标记置 y。
 # 根因：workflow 在 clone 后立即跑过一次 make defconfig（Generate Variables 步骤），
 # 那时 passwall2 还没注册，于是 .config 里被写入 "# CONFIG_FEED_passwall2 is not set"。
@@ -239,22 +271,38 @@ echo ">>> OK: all 7 PassWall2 deps enabled in .config"
 # 上一版这些全 OK，界面包却仍被 defconfig 丢弃。这里直接跑一次 defconfig，
 # 然后检查最终 .config 里 luci-app-passwall2 到底是不是 =y。
 # 这样任何"包被丢弃"的问题都会在编译开始前几分钟就 FATAL，不再空等 1.5 小时。
-echo ">>> v5.4: running make defconfig to verify final package selection..."
-make defconfig >/tmp/v54_defconfig.log 2>&1 || {
-  echo ">>> FATAL: make defconfig failed (v5.4 decisive check)." >&2
-  tail -40 /tmp/v54_defconfig.log >&2
+echo ">>> v5.5: running make defconfig to verify final package selection..."
+make defconfig >/tmp/v55_defconfig.log 2>&1 || {
+  echo ">>> FATAL: make defconfig failed (v5.5 decisive check)." >&2
+  tail -40 /tmp/v55_defconfig.log 2>/dev/null >&2 || true
   exit 1
 }
 if grep -q '^CONFIG_PACKAGE_luci-app-passwall2=y' .config 2>/dev/null; then
-  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.4 decisive check)"
+  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.5 decisive check)"
 else
   echo ">>> FATAL: luci-app-passwall2 is NOT selected in final .config after defconfig." >&2
-  echo ">>> DIAG: grep config-package.in:" >&2
-  grep -n 'luci-app-passwall2' tmp/.config-package.in 2>/dev/null | head -5 >&2 || true
+  echo ">>> DIAG: full pw2 Kconfig block:" >&2
+  DS=$(grep -n '^config PACKAGE_luci-app-passwall2$' tmp/.config-package.in 2>/dev/null | head -1 | cut -d: -f1)
+  if [ -n "$DS" ]; then
+    DE=$(awk -v s="$DS" 'NR>s && /^config /{print NR; exit}' tmp/.config-package.in)
+    [ -n "$DE" ] || DE=$((DS + 80))
+    sed -n "${DS},${DE}p" tmp/.config-package.in >&2
+  else
+    echo "(no config PACKAGE_luci-app-passwall2 in tmp/.config-package.in)" >&2
+  fi
+  echo ">>> DIAG: defconfig log tail:" >&2
+  tail -40 /tmp/v55_defconfig.log 2>/dev/null >&2 || true
   echo ">>> DIAG: .config passwall lines:" >&2
-  grep -n 'passwall' .config 2>/dev/null | head -20 >&2 || true
+  grep -n 'passwall' .config 2>/dev/null | head -30 >&2 || true
   echo ">>> DIAG: feed symlink:" >&2
-  ls -ld package/feeds/passwall2/luci-app-passwall2 2>/dev/null >&2 || true
+  ls -ld package/feeds/passwall2/luci-app-passwall2 >&2 2>&1 || true
+  echo ">>> DIAG: 17 deps status (y/missing):" >&2
+  for dep in coreutils coreutils-base64 coreutils-nohup coreutils-timeout curl ip-full \
+             libuci-lua lua luci-compat luci-lib-jsonc lyaml resolveip tcping geoview \
+             v2ray-geoip v2ray-geosite unzip; do
+    printf '%-20s ' "$dep" >&2
+    grep -q "^CONFIG_PACKAGE_${dep}=y$" .config 2>/dev/null && echo y >&2 || echo MISSING >&2
+  done
   exit 1
 fi
 # 扫描缓存重建后，passwall_packages 独有包（xray-core 等）也应可见；仅提示不致命
