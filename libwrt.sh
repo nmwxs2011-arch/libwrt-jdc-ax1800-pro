@@ -17,6 +17,10 @@ set -e
 #         shadowsocks-rust-sslocal -> 触发 rust host 工具链从 rust-lang CI 下载 LLVM，
 #         该 URL 404 导致编译失败）。用户核心是 SingBox，无需 shadowsocks-rust。
 #   v5.8：设 LUCI_DEFAULT:=y 让 Kconfig 主包无条件 `default y`，defconfig 必然选中。
+#   v6.2：新增 OpenClash（Mihomo/Clash Meta）为主代理。官方无 feed，改为
+#         sparse-checkout 到 package/luci-app-openclash；依赖 ruby/ruby-yaml/bash/
+#         dnsmasq-full 等在 configs_v62.config 显式置 y。PassWall2 包保留但不预配置。
+#         两个代理都不在首启自动拉起，OpenClash 内核由用户首次使用时下载。
 # ============================================================
 
 # ---------- 1) dnsmasq DNSMASQ HIJACK 端口补丁 ----------
@@ -151,6 +155,48 @@ chmod +x files/etc/uci-defaults/99-custom
 ./scripts/feeds update passwall2
 ./scripts/feeds install -p passwall_packages -a
 ./scripts/feeds install -p passwall2 -a
+
+# ---------- 4b) [v6.2] 加入 OpenClash（不走 feed，直接 sparse-checkout 到 package/） ----------
+# OpenClash 官方没有 feed 源，README 推荐的编译方式是把它 clone 到
+# package/luci-app-openclash。必须放在 tmp 缓存清理/重建之前，否则新包不会
+# 进入 tmp/.config-package.in，defconfig 会丢弃 CONFIG_PACKAGE_luci-app-openclash。
+# 用 sparse-checkout 只取 luci-app-openclash 子目录，避免把整个仓库塞进源码树。
+OC_DIR="package/luci-app-openclash"
+if [ -f "$OC_DIR/Makefile" ]; then
+  echo ">>> v6.2: OpenClash already present at $OC_DIR"
+else
+  echo ">>> v6.2: cloning OpenClash (sparse) into $OC_DIR"
+  rm -rf "$OC_DIR"
+  mkdir -p "$OC_DIR"
+  git clone --depth 1 --filter=blob:none --sparse \
+    https://github.com/vernesong/OpenClash.git "$OC_DIR" || {
+      echo ">>> FATAL: OpenClash clone failed; trying branch fallback" >&2
+      rm -rf "$OC_DIR"; mkdir -p "$OC_DIR"
+      ( cd "$OC_DIR" && git init -q && \
+        git remote add -f origin https://github.com/vernesong/OpenClash.git && \
+        git config core.sparseCheckout true && \
+        echo "luci-app-openclash" > .git/info/sparse-checkout && \
+        git pull --depth 1 origin master ) || {
+          echo ">>> FATAL: OpenClash clone fallback failed" >&2; exit 1; }
+    }
+  # 若首次 clone 是 --sparse 但未自动 sparse-checkout 子目录，显式设置
+  if [ ! -f "$OC_DIR/luci-app-openclash/Makefile" ]; then
+    ( cd "$OC_DIR" && git sparse-checkout set luci-app-openclash ) || true
+  fi
+  if [ -f "$OC_DIR/luci-app-openclash/Makefile" ]; then
+    # 把子目录内容上移到 package/luci-app-openclash 根，符合 OpenWrt package 布局
+    cp -a "$OC_DIR/luci-app-openclash/." "$OC_DIR/"
+    rm -rf "$OC_DIR/luci-app-openclash"
+  fi
+fi
+# 最终校验：Makefile 必须存在，否则 defconfig 看不到包
+if [ ! -f "$OC_DIR/Makefile" ]; then
+  echo ">>> FATAL: $OC_DIR/Makefile missing after OpenClash setup" >&2
+  find "$OC_DIR" -maxdepth 2 -name Makefile 2>/dev/null | head >&2 || true
+  exit 1
+fi
+echo ">>> v6.2: OpenClash Makefile ready at $OC_DIR/Makefile"
+grep -n 'PKG_NAME\|PKG_VERSION' "$OC_DIR/Makefile" | head -4 >&2 || true
 
 # 【关键修复 v5.4 — 本次根因】清掉 workflow 早期 defconfig 留下的 tmp 扫描缓存并重建。
 # 根因：workflow 在 Generate Variables 步骤（feeds.conf 还没有 passwall 源时）跑过
@@ -384,3 +430,23 @@ else
   grep -n '192.168' "$CFG_GEN" 2>/dev/null | head -10 >&2 || true
   exit 1
 fi
+
+# ---------- 6) [v6.2] OpenClash 可见性自检 ----------
+# tmp 缓存已在第 4 步重建；此处确认 luci-app-openclash 的 Kconfig 符号存在，
+# 且依赖包（ruby/ruby-yaml/bash/dnsmasq-full）也被扫描到，避免 STEP 13 校验失败。
+if grep -q '^config PACKAGE_luci-app-openclash$' tmp/.config-package.in 2>/dev/null; then
+  echo ">>> OK: luci-app-openclash symbol present in Kconfig"
+else
+  echo ">>> WARNING: luci-app-openclash symbol NOT found in tmp/.config-package.in" >&2
+  echo ">>> DIAG (may be in a nested config line):" >&2
+  grep -n 'openclash' tmp/.config-package.in 2>/dev/null | head >&2 || true
+fi
+for dep in ruby ruby-yaml bash dnsmasq-full kmod-nft-tproxy; do
+  if grep -q "^config PACKAGE_${dep}$" tmp/.config-package.in 2>/dev/null; then
+    echo ">>> OK: dep $dep visible"
+  else
+    echo ">>> WARNING: dep $dep NOT visible in Kconfig" >&2
+  fi
+done
+# 首启不自动拉起任何代理：OpenClash 需用户手动下载内核并导入订阅。
+# 99-custom 里不写任何 openclash/passwall 的 enable，确保首次启动代理默认关闭。
