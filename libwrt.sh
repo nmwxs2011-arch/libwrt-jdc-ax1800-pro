@@ -264,6 +264,37 @@ else
   exit 1
 fi
 
+# 【关键修复 v6.2a】关闭 Ruby YJIT/ZJIT，避免 rust host 工具链下载 LLVM 404。
+# OpenClash 依赖 ruby；ruby Makefile 里 RUBY_ENABLE_YJIT 在 aarch64 上 `default y`，
+# 且 PKG_BUILD_DEPENDS 含 `RUBY_ENABLE_YJIT:rust/host` -> 触发编译 rust ->
+# 从 ci-artifacts.rust-lang.org 下载 LLVM tar.xz 返回 404 -> STEP 15 失败（v6.2 实测）。
+# OpenClash 的规则更新脚本不需要 JIT，直接把 default y 改成 default n。
+RUBY_MK="feeds/packages/lang/ruby/Makefile"
+if [ -f "$RUBY_MK" ]; then
+  cp "$RUBY_MK" "$RUBY_MK.v62bak"
+  python3 - "$RUBY_MK" <<'PYEOF'
+import sys, re
+p = sys.argv[1]
+t = open(p, encoding='utf-8', errors='replace').read()
+# 只改 RUBY_ENABLE_YJIT 块内的 `default y` -> `default n`
+m = re.search(r'(config RUBY_ENABLE_YJIT\b.*?)(?=\n\s*config |\Z)', t, re.S)
+if m:
+    block = m.group(1)
+    if re.search(r'\bdefault\s+y\b', block):
+        newblock = re.sub(r'(\bdefault\s+)y\b', r'\1n', block, count=1)
+        t = t[:m.start()] + newblock + t[m.end():]
+        open(p, 'w', encoding='utf-8').write(t)
+        print('>>> v6.2a: RUBY_ENABLE_YJIT default y -> n')
+    else:
+        print('>>> v6.2a: RUBY_ENABLE_YJIT already not default y')
+else:
+    print('>>> v6.2a: RUBY_ENABLE_YJIT config block not found', file=sys.stderr)
+PYEOF
+  grep -n -A4 'config RUBY_ENABLE_YJIT' "$RUBY_MK" | head -6 >&2 || true
+else
+  echo ">>> WARNING: $RUBY_MK not found; relying on seed `# CONFIG_RUBY_ENABLE_YJIT is not set`" >&2
+fi
+
 # 【关键修复 v5.7】阻止 luci.mk 给 passwall2 自动追加 luci-lua-runtime 依赖。
 # luci.mk 会对所有含 luasrc 的 luci 包自动 `LUCI_DEPENDS += +luci-lua-runtime`，
 # 而 luci-lua-runtime 自身带 9 个依赖（luci-base/lua/luci-lib-base/.../ucode-mod-lua），
