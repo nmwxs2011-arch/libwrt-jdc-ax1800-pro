@@ -12,10 +12,11 @@ set -e
 #   3) 首次启动配置 99-custom（管理地址 / 打印 / 扫描 / 定时 / 服务自启）
 #   4) 只更新新增的 PassWall2 源（不 clean、不全量 update，保护 nss feed）
 #   5) 默认管理地址改为 192.168.123.1（config_generate + uci-defaults 双保险）
-#   v5.8：真正根因修复——Kconfig 主包 default 条件不成立导致 defconfig 压成 n。
-#         设 LUCI_DEFAULT:=y 让 luci.mk 生成无条件 `default y`，defconfig 必然选中；
-#         这是源码级 patch，STEP 13 二次 defconfig 也持久生效。
-#         保留 Basic Core 默认 SingBox；不再清空 LUCI_DEPENDS（v5.6/v5.7 证明无效）。
+#   v5.9：在 v5.8 基础上修复 STEP 15 编译失败——关闭 PassWall2 的
+#         INCLUDE_Shadowsocks_Rust_Client 默认（它在 aarch64 上 default y，会 select
+#         shadowsocks-rust-sslocal -> 触发 rust host 工具链从 rust-lang CI 下载 LLVM，
+#         该 URL 404 导致编译失败）。用户核心是 SingBox，无需 shadowsocks-rust。
+#   v5.8：设 LUCI_DEFAULT:=y 让 Kconfig 主包无条件 `default y`，defconfig 必然选中。
 # ============================================================
 
 # ---------- 1) dnsmasq DNSMASQ HIJACK 端口补丁 ----------
@@ -204,7 +205,13 @@ if [ -f "$PW2_MK" ]; then
   # Basic Core 默认 All/Xray → SingBox，避开 xray-core 的 select。
   sed -i 's/default PACKAGE_$(PKG_NAME)_Basic_Core_All if aarch64||arm||i386||x86_64/default PACKAGE_$(PKG_NAME)_Basic_Core_SingBox/' "$PW2_MK"
   sed -i '/^[[:space:]]*default PACKAGE_$(PKG_NAME)_Basic_Core_Xray[[:space:]]*$/d' "$PW2_MK"
-  echo ">>> v5.8: pw2 Makefile patched (LUCI_DEFAULT:=y, Basic Core default=SingBox)"
+  # 【v5.9 修复编译失败】关闭 Shadowsocks Rust Client 默认。
+  # 它 default y if aarch64 会 select shadowsocks-rust-sslocal，进而触发 rust host
+  # 工具链编译；rust 1.96.0 从 ci-artifacts.rust-lang.org 下载预编译 LLVM 时 404
+  # （旧构建被删），导致 STEP 15 失败。用户用 SingBox 核心，不需要该组件。
+  # 只改这一处 default（该 config 块内唯一的 `default y if aarch64||x86_64`）。
+  sed -i 's/default y if aarch64||x86_64/default n/' "$PW2_MK"
+  echo ">>> v5.9: pw2 Makefile patched (LUCI_DEFAULT:=y, Basic Core=SingBox, ss-rust client default=n)"
   grep -n 'LUCI_DEFAULT\|LUCI_TITLE\|Basic_Core_SingBox' "$PW2_MK" | head -10 >&2 || true
 else
   echo ">>> FATAL: $PW2_MK not found; cannot patch PassWall2 Makefile" >&2
@@ -305,14 +312,14 @@ echo ">>> OK: all 7 PassWall2 deps enabled in .config"
 # 上一版这些全 OK，界面包却仍被 defconfig 丢弃。这里直接跑一次 defconfig，
 # 然后检查最终 .config 里 luci-app-passwall2 到底是不是 =y。
 # 这样任何"包被丢弃"的问题都会在编译开始前几分钟就 FATAL，不再空等 1.5 小时。
-echo ">>> v5.8: running make defconfig to verify final package selection..."
+echo ">>> v5.9: running make defconfig to verify final package selection..."
 make defconfig >/tmp/v56_defconfig.log 2>&1 || {
-  echo ">>> FATAL: make defconfig failed (v5.8 decisive check)." >&2
+  echo ">>> FATAL: make defconfig failed (v5.9 decisive check)." >&2
   tail -40 /tmp/v56_defconfig.log 2>/dev/null >&2 || true
   exit 1
 }
 if grep -q '^CONFIG_PACKAGE_luci-app-passwall2=y' .config 2>/dev/null; then
-  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.8 decisive check)"
+  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.9 decisive check)"
 else
   echo ">>> FATAL: luci-app-passwall2 is NOT selected in final .config after defconfig." >&2
   echo ">>> DIAG: full pw2 Kconfig block:" >&2
