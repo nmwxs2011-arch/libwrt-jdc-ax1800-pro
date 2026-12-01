@@ -12,7 +12,7 @@ set -e
 #   3) 首次启动配置 99-custom（管理地址 / 打印 / 扫描 / 定时 / 服务自启）
 #   4) 只更新新增的 PassWall2 源（不 clean、不全量 update，保护 nss feed）
 #   5) 默认管理地址改为 192.168.123.1（config_generate + uci-defaults 双保险）
-#   v5.6：改 feeds 源码 Makefile（清空 LUCI_DEPENDS + Basic Core 默认 SingBox），
+#   v5.7：改 feeds 源码 Makefile（清空 LUCI_DEPENDS + Basic Core 默认 SingBox），
 #         解决「软链/FEED/依赖全 OK，但 defconfig 仍把它踢成 not set」的最后一环。
 #         不再改 tmp 生成文件——prepare-tmpinfo: FORCE 每次重扫都会覆盖那种补丁。
 # ============================================================
@@ -168,7 +168,7 @@ make prepare-tmpinfo >/dev/null 2>&1 || {
   echo ">>> WARNING: prepare-tmpinfo failed; will retry via defconfig later" >&2
 }
 
-# 【关键修复 v5.6】改 PassWall2 的 feeds 源码 Makefile（不是 tmp 生成文件）。
+# 【关键修复 v5.7】改 PassWall2 的 feeds 源码 Makefile（不是 tmp 生成文件）。
 # 根因（读 scripts/package-metadata.pl 的 mconf_depends 确认）：
 #   luci.mk 把 LUCI_DEPENDS 赋给 Package 的 DEPENDS；每个 "+" 依赖在生成 Kconfig 时
 #   会被递归展开它自身的 depends（package-metadata.pl 第 ~208 行：
@@ -196,11 +196,31 @@ if [ -f "$PW2_MK" ]; then
   # 第一条 default 改成 SingBox，第二条 Xray 直接删掉，避免重复 default。
   sed -i 's/default PACKAGE_$(PKG_NAME)_Basic_Core_All if aarch64||arm||i386||x86_64/default PACKAGE_$(PKG_NAME)_Basic_Core_SingBox/' "$PW2_MK"
   sed -i '/^[[:space:]]*default PACKAGE_$(PKG_NAME)_Basic_Core_Xray[[:space:]]*$/d' "$PW2_MK"
-  echo ">>> v5.6: pw2 Makefile patched (LUCI_DEPENDS cleared, Basic Core default=SingBox)"
+  echo ">>> v5.7: pw2 Makefile patched (LUCI_DEPENDS cleared, Basic Core default=SingBox)"
   grep -n 'LUCI_DEPENDS\|Basic_Core_SingBox' "$PW2_MK" | head -10 >&2 || true
 else
   echo ">>> FATAL: $PW2_MK not found; cannot patch PassWall2 Makefile" >&2
   exit 1
+fi
+
+# 【关键修复 v5.7】阻止 luci.mk 给 passwall2 自动追加 luci-lua-runtime 依赖。
+# luci.mk 会对所有含 luasrc 的 luci 包自动 `LUCI_DEPENDS += +luci-lua-runtime`，
+# 而 luci-lua-runtime 自身带 9 个依赖（luci-base/lua/luci-lib-base/.../ucode-mod-lua），
+# package-metadata.pl 会把这些依赖递归展开成主包的 `depends on`，
+# 任一条件不满足 → 主包被压成 n。这才是 v5.4/v5.5/v5.6 反复失败的真凶。
+# 把 PKG_NAME 加入 filter-out，luci.mk 便跳过自动追加；主包 DEPENDS 真正为空。
+LUCI_MK="feeds/luci/luci.mk"
+if [ -f "$LUCI_MK" ]; then
+  cp "$LUCI_MK" "$LUCI_MK.v56bak"
+  if grep -q 'filter-out luci-lib-base luci-lua-runtime luci-app-passwall2' "$LUCI_MK"; then
+    echo ">>> v5.7: luci.mk already patched for passwall2"
+  else
+    sed -i 's/filter-out luci-lib-base luci-lua-runtime,$(PKG_NAME)/filter-out luci-lib-base luci-lua-runtime luci-app-passwall2,$(PKG_NAME)/' "$LUCI_MK"
+  fi
+  echo ">>> v5.7: luci.mk patched (passwall2 excluded from auto luci-lua-runtime dep)"
+  grep -n 'filter-out luci-lib-base' "$LUCI_MK" | head -2 >&2 || true
+else
+  echo ">>> WARNING: $LUCI_MK not found; auto dependency may persist" >&2
 fi
 
 # 【关键修复 v5】显式把 .config 里的 FEED 标记置 y。
@@ -277,18 +297,18 @@ echo ">>> OK: all 7 PassWall2 deps enabled in .config"
 # 上一版这些全 OK，界面包却仍被 defconfig 丢弃。这里直接跑一次 defconfig，
 # 然后检查最终 .config 里 luci-app-passwall2 到底是不是 =y。
 # 这样任何"包被丢弃"的问题都会在编译开始前几分钟就 FATAL，不再空等 1.5 小时。
-echo ">>> v5.6: running make defconfig to verify final package selection..."
+echo ">>> v5.7: running make defconfig to verify final package selection..."
 make defconfig >/tmp/v56_defconfig.log 2>&1 || {
-  echo ">>> FATAL: make defconfig failed (v5.6 decisive check)." >&2
+  echo ">>> FATAL: make defconfig failed (v5.7 decisive check)." >&2
   tail -40 /tmp/v56_defconfig.log 2>/dev/null >&2 || true
   exit 1
 }
 if grep -q '^CONFIG_PACKAGE_luci-app-passwall2=y' .config 2>/dev/null; then
-  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.6 decisive check)"
+  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.7 decisive check)"
 else
   echo ">>> FATAL: luci-app-passwall2 is NOT selected in final .config after defconfig." >&2
   echo ">>> DIAG: full pw2 Kconfig block:" >&2
-  DS=$(grep -n '^config PACKAGE_luci-app-passwall2$' tmp/.config-package.in 2>/dev/null | head -1 | cut -d: -f1)
+  DS=$(grep -n '^[[:space:]]*config PACKAGE_luci-app-passwall2' tmp/.config-package.in 2>/dev/null | head -1 | cut -d: -f1)
   if [ -n "$DS" ]; then
     DE=$(awk -v s="$DS" 'NR>s && /^config /{print NR; exit}' tmp/.config-package.in)
     [ -n "$DE" ] || DE=$((DS + 80))
