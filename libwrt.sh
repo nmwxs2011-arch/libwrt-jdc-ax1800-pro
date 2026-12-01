@@ -12,9 +12,10 @@ set -e
 #   3) 首次启动配置 99-custom（管理地址 / 打印 / 扫描 / 定时 / 服务自启）
 #   4) 只更新新增的 PassWall2 源（不 clean、不全量 update，保护 nss feed）
 #   5) 默认管理地址改为 192.168.123.1（config_generate + uci-defaults 双保险）
-#   v5.7：改 feeds 源码 Makefile（清空 LUCI_DEPENDS + Basic Core 默认 SingBox），
-#         解决「软链/FEED/依赖全 OK，但 defconfig 仍把它踢成 not set」的最后一环。
-#         不再改 tmp 生成文件——prepare-tmpinfo: FORCE 每次重扫都会覆盖那种补丁。
+#   v5.8：真正根因修复——Kconfig 主包 default 条件不成立导致 defconfig 压成 n。
+#         设 LUCI_DEFAULT:=y 让 luci.mk 生成无条件 `default y`，defconfig 必然选中；
+#         这是源码级 patch，STEP 13 二次 defconfig 也持久生效。
+#         保留 Basic Core 默认 SingBox；不再清空 LUCI_DEPENDS（v5.6/v5.7 证明无效）。
 # ============================================================
 
 # ---------- 1) dnsmasq DNSMASQ HIJACK 端口补丁 ----------
@@ -185,19 +186,26 @@ make prepare-tmpinfo >/dev/null 2>&1 || {
 #   改源码 Makefile 才会被 FORCE 重扫读到，持久生效。
 PW2_MK="feeds/passwall2/luci-app-passwall2/Makefile"
 if [ -f "$PW2_MK" ]; then
-  cp "$PW2_MK" "$PW2_MK.v55bak"
-  # 清空 LUCI_DEPENDS 的多行赋值（从 "LUCI_DEPENDS:=..." 到最后一行续行，含末行）
-  awk '
-    /^LUCI_DEPENDS:=/ { in_deps=1; print "LUCI_DEPENDS:="; next }
-    in_deps { if ($0 !~ /\\$/) in_deps=0; next }
-    { print }
-  ' "$PW2_MK" > "$PW2_MK.v56" && mv "$PW2_MK.v56" "$PW2_MK"
+  cp "$PW2_MK" "$PW2_MK.v58bak"
+  # 【v5.8 决定性修复】设 LUCI_DEFAULT:=y。
+  # luci.mk 第168行 `$(if $(LUCI_DEFAULT),DEFAULT:=$(LUCI_DEFAULT))` 会把它写进
+  # Package 元数据；package-metadata.pl 第309/320行据此生成无条件 `default y`：
+  #     config PACKAGE_luci-app-passwall2
+  #         tristate "..."
+  #         default y            <-- 关键：不再依赖 DEFAULT_xxx 或 ALL
+  # 之前 v5.6/v5.7 是 `default y if DEFAULT_luci-app-passwall2`，seed 里没有该符号，
+  # ALL 也没开，所以 defconfig 判为 n。改成无条件 default y 后必然选中。
+  # 插在 LUCI_TITLE 之前（Makefile 顶层变量区，luci.mk 在 include 时读取）。
+  if grep -q '^LUCI_DEFAULT:=' "$PW2_MK"; then
+    sed -i 's/^LUCI_DEFAULT:=.*/LUCI_DEFAULT:=y/' "$PW2_MK"
+  else
+    sed -i '/^LUCI_TITLE:=/i LUCI_DEFAULT:=y' "$PW2_MK"
+  fi
   # Basic Core 默认 All/Xray → SingBox，避开 xray-core 的 select。
-  # 第一条 default 改成 SingBox，第二条 Xray 直接删掉，避免重复 default。
   sed -i 's/default PACKAGE_$(PKG_NAME)_Basic_Core_All if aarch64||arm||i386||x86_64/default PACKAGE_$(PKG_NAME)_Basic_Core_SingBox/' "$PW2_MK"
   sed -i '/^[[:space:]]*default PACKAGE_$(PKG_NAME)_Basic_Core_Xray[[:space:]]*$/d' "$PW2_MK"
-  echo ">>> v5.7: pw2 Makefile patched (LUCI_DEPENDS cleared, Basic Core default=SingBox)"
-  grep -n 'LUCI_DEPENDS\|Basic_Core_SingBox' "$PW2_MK" | head -10 >&2 || true
+  echo ">>> v5.8: pw2 Makefile patched (LUCI_DEFAULT:=y, Basic Core default=SingBox)"
+  grep -n 'LUCI_DEFAULT\|LUCI_TITLE\|Basic_Core_SingBox' "$PW2_MK" | head -10 >&2 || true
 else
   echo ">>> FATAL: $PW2_MK not found; cannot patch PassWall2 Makefile" >&2
   exit 1
@@ -297,14 +305,14 @@ echo ">>> OK: all 7 PassWall2 deps enabled in .config"
 # 上一版这些全 OK，界面包却仍被 defconfig 丢弃。这里直接跑一次 defconfig，
 # 然后检查最终 .config 里 luci-app-passwall2 到底是不是 =y。
 # 这样任何"包被丢弃"的问题都会在编译开始前几分钟就 FATAL，不再空等 1.5 小时。
-echo ">>> v5.7: running make defconfig to verify final package selection..."
+echo ">>> v5.8: running make defconfig to verify final package selection..."
 make defconfig >/tmp/v56_defconfig.log 2>&1 || {
-  echo ">>> FATAL: make defconfig failed (v5.7 decisive check)." >&2
+  echo ">>> FATAL: make defconfig failed (v5.8 decisive check)." >&2
   tail -40 /tmp/v56_defconfig.log 2>/dev/null >&2 || true
   exit 1
 }
 if grep -q '^CONFIG_PACKAGE_luci-app-passwall2=y' .config 2>/dev/null; then
-  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.7 decisive check)"
+  echo ">>> OK: luci-app-passwall2=y present in final .config (v5.8 decisive check)"
 else
   echo ">>> FATAL: luci-app-passwall2 is NOT selected in final .config after defconfig." >&2
   echo ">>> DIAG: full pw2 Kconfig block:" >&2
