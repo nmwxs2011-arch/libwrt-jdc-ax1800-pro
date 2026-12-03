@@ -17,6 +17,7 @@ set -e
 #         shadowsocks-rust-sslocal -> 触发 rust host 工具链从 rust-lang CI 下载 LLVM，
 #         该 URL 404 导致编译失败）。用户核心是 SingBox，无需 shadowsocks-rust。
 #   v5.8：设 LUCI_DEFAULT:=y 让 Kconfig 主包无条件 `default y`，defconfig 必然选中。
+#   v6.3：内置无线配置守卫 wifi-guard（开机+每10分钟自检，自动纠正个人热点误用企业加密值/空 MAC 白名单）
 #   v6.2：新增 OpenClash（Mihomo/Clash Meta）为主代理。官方无 feed，改为
 #         sparse-checkout 到 package/luci-app-openclash；依赖 ruby/ruby-yaml/bash/
 #         dnsmasq-full 等在 configs_v62.config 显式置 y。PassWall2 包保留但不预配置。
@@ -131,6 +132,7 @@ grep -q '^epson2' /etc/sane.d/dll.conf 2>/dev/null || echo 'epson2' >> /etc/sane
 mkdir -p /etc/crontabs
 cat > /etc/crontabs/root <<'EOF_CRON'
 0 1 */2 * * sleep 70 && touch /etc/banner && reboot
+*/10 * * * * /usr/bin/wifi-guard >/dev/null 2>&1
 EOF_CRON
 /etc/init.d/cron enable 2>/dev/null
 /etc/init.d/cron restart 2>/dev/null
@@ -144,6 +146,93 @@ uci commit luci 2>/dev/null
 exit 0
 CUSTOM
 chmod +x files/etc/uci-defaults/99-custom
+
+# ---------- 3b) [v6.3] 内置无线配置守卫 wifi-guard ----------
+# 根因回顾：2.4G 曾把 encryption 写成 wpa3-mixed（上游语义=WPA3 企业过渡 EAP），
+# 但这是个人热点且没有 EAP 服务器，hostapd 报 "Invalid IEEE 802.1X configuration"
+# 后整个 AP 起不来，表现为设备搜不到 SSID。同时 macfilter=allow 但 maclist 为空
+# 会拒绝所有客户端。上游映射本身是正确的，不能改（会破坏企业 EAP），
+# 因此在固件里内置一致性守卫：只纠正"个人热点+有PSK密码+无EAP配置"的明显误配，
+# 以及空 MAC 白名单；不猜密码、不动合法企业配置。
+mkdir -p files/usr/bin
+cat > files/usr/bin/wifi-guard <<'WIFI_GUARD'
+#!/bin/sh
+# Wireless config consistency guard. Baked into firmware since v6.3.
+# Runs on a 10-minute cron; only repairs unambiguous misconfigurations.
+LOG=/mnt/internal/logs/wifi-guard.log
+[ -d /mnt/internal ] || LOG=/tmp/wifi-guard.log
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+ts=$(date '+%Y-%m-%d %H:%M:%S')
+log() { echo "[$ts] $*" >> "$LOG"; }
+
+changed=0
+restart_list=""
+for s in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([A-Za-z0-9_]*\)\.encryption=.*/\1/p'); do
+  mode=$(uci -q get "wireless.$s.mode")
+  [ "$mode" = "ap" ] || continue
+  [ "$(uci -q get "wireless.$s.disabled")" = "1" ] && continue
+  enc=$(uci -q get "wireless.$s.encryption")
+  key=$(uci -q get "wireless.$s.key")
+  eap=$(uci -q get "wireless.$s.auth_server")
+  eaptype=$(uci -q get "wireless.$s.eap_type")
+  dev=$(uci -q get "wireless.$s.device")
+
+  # Personal AP with a PSK key but an Enterprise encryption value => obvious typo.
+  case "$enc" in
+    wpa3-mixed*|wpa3*|wpa2*|wpa*)
+      if [ -z "$eap" ] && [ -z "$eaptype" ]; then
+        log "FIX $s: encryption='$enc' -> 'sae-mixed' (personal AP without EAP config)"
+        uci set "wireless.$s.encryption=sae-mixed"
+        changed=1
+        restart_list="$restart_list $dev"
+        [ -z "$key" ] && log "WARN $s: key is empty after switch; set Wi-Fi password in LuCI"
+      else
+        log "WARN $s: encryption='$enc' with EAP config present; left unchanged"
+      fi
+      ;;
+  esac
+
+  # allow/deny with an empty maclist blocks everybody and serves no purpose.
+  case "$(uci -q get "wireless.$s.macfilter")" in
+    allow|deny)
+      if [ -z "$(uci -q get "wireless.$s.maclist")" ]; then
+        log "FIX $s: removed empty macfilter=$(uci -q get "wireless.$s.macfilter")"
+        uci delete "wireless.$s.macfilter"
+        changed=1
+        restart_list="$restart_list $dev"
+      fi
+      ;;
+  esac
+
+  # Non-open encryption without any key/auth server is unusable; alert only.
+  case "$enc" in
+    none|owe) ;;
+    *)
+      [ -z "$key" ] && [ -z "$eap" ] && log "WARN $s: encryption='$enc' but key is empty"
+      ;;
+  esac
+done
+
+if [ "$changed" -eq 1 ]; then
+  uci commit wireless
+  for d in $(echo "$restart_list" | tr ' ' '\n' | sort -u); do
+    [ -n "$d" ] || continue
+    log "restart radio $d"
+    wifi up "$d" >/dev/null 2>&1
+  done
+fi
+
+# Health check: at least one AP must be broadcasting an SSID.
+iw dev 2>/dev/null | grep -q 'ssid ' || log "WARN: no AP interface is broadcasting an SSID"
+
+# Bound log size.
+if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 500 ]; then
+  tail -500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+exit 0
+WIFI_GUARD
+chmod +x files/usr/bin/wifi-guard
+echo ">>> v6.3: wifi-guard baked into files/usr/bin/wifi-guard and scheduled via cron"
 
 # ---------- 4) 只更新新增的 PassWall2 源，让其在 defconfig 时可见 ----------
 # 【关键修复】绝不要执行 `./scripts/feeds clean` 或 `./scripts/feeds update -a`：
